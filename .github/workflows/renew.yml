@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '30 22 * * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    - cron: '30 22 * * *' # 每天UTC 22:30 (北京时间6:30), 自行根据服务到期时间调整
   workflow_dispatch:
 
 jobs:
@@ -36,8 +36,8 @@ jobs:
 
       - name: 🚀 运行续期脚本
         env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
