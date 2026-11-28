@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess, ctypes
+import os, re, sys, time, random, requests, subprocess,ctypes
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
-DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN") or ""   # Discord Token 必填，用于登录
-EMAIL         = os.environ.get("EMAIL") or ""           # 可选，仅用于 Telegram 通知中显示账户名
+EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
+PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
 TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
 
 BASE_URL = "https://bot-hosting.net"
 
-if not DISCORD_TOKEN:
-    print("ℹ️ 未配置 DISCORD_TOKEN, 脚本终止。")
+if not (EMAIL and PASSWORD):
+    print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
     sys.exit(1)
 
 # 发送tg通知
@@ -32,23 +32,20 @@ def send_telegram_message(message: str):
 def format_notification(status: str, extra: str = "", error: str = "", expiry_date: str = "") -> str:
     local_time = time.gmtime(time.time() + 8 * 3600)
     now = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
-    if EMAIL:
-        if '@' in EMAIL:
-            name, domain = EMAIL.split('@', 1)
-            if len(name) > 4:
-                masked_account = f"{name[:2]}****{name[-2:]}@{domain}"
-            else:
-                masked_account = f"{name}@{domain}"
+    if '@' in EMAIL:
+        name, domain = EMAIL.split('@', 1)
+        if len(name) > 4:
+            masked_email = f"{name[:2]}****{name[-2:]}@{domain}"
         else:
-            masked_account = EMAIL[:2] + '****'
+            masked_email = f"{name}@{domain}"
     else:
-        masked_account = f"Discord ({DISCORD_TOKEN[:6]}****)"
+        masked_email = EMAIL[:2] + '****' 
     
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
         "",
         f"{status}",
-        f"👤 登录账户: {masked_account}",
+        f"👤 登录账户: {masked_email}",
     ]
     if expiry_date:
         lines.append(f"📅 到期时间: {expiry_date}")
@@ -102,6 +99,7 @@ def diag_turnstile_dom(sb, errors=None):
             print("   [diag][exec-error] " + str(err)[:200])
 
 #  页面注入脚本
+# Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
 TURNSTILE_TOKEN_JS = """
 try { if (window.turnstile && window.turnstile.getResponse) {
         var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
@@ -114,7 +112,6 @@ return document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
 ) !== null;
 """
-
 TS_COORDS_JS = """
 function findWidget(root) {
     var els = root.querySelectorAll(
@@ -148,6 +145,7 @@ var hr = hit.getBoundingClientRect();
 return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
 """
 
+# Turnstile 脚本异步渲染，轮询等待组件出现
 def wait_turnstile_present(sb, timeout=12):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -312,20 +310,25 @@ def normalize_date(date_str: str) -> str:
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
+DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+
+# 获取过期日期
 DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,
-        DATE_RE,
+        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
+        DATE_RE,                                # 兜底匹配
     ]
     
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
+            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
             
     return None
 
+# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
 def get_expiry_from_dom(sb) -> str:
     for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
         try:
@@ -336,98 +339,6 @@ def get_expiry_from_dom(sb) -> str:
         except Exception:
             pass
     return None
-
-# Discord Token 登录流程
-def login_with_discord_token(sb, token: str) -> bool:
-    clean_token = token.strip().strip('"').strip("'")
-    print("🔑 正在注入 Discord Token...")
-    sb.open("https://discord.com/login")
-    sb.wait_for_ready_state_complete()
-    sb.sleep(3)
-
-    # 通过 iframe 写入 localStorage 绕过 Discord 页面对 localStorage 的清空/劫持
-    inject_js = f"""
-    (function(token) {{
-        setInterval(() => {{
-            let iframe = document.createElement('iframe');
-            document.body.appendChild(iframe);
-            iframe.contentWindow.localStorage.token = `"${{token}}"`;
-        }}, 50);
-        setTimeout(() => {{
-            location.reload();
-        }}, 2000);
-    }})({repr(clean_token)});
-    """
-    sb.execute_script(inject_js)
-    sb.sleep(6)
-    sb.wait_for_ready_state_complete()
-
-    if "discord.com/login" in sb.get_current_url():
-        print("❌ Discord Token 注入后仍停留在登录页，请检查 Token 是否有效或已过期")
-        return False
-
-    print("✅ Discord 网页端会话已建立")
-
-    # 前往 Bot-Hosting 登录页触发 Discord OAuth
-    print(f"🌐 访问 {BASE_URL}/login")
-    sb.open(f"{BASE_URL}/login")
-    sb.wait_for_ready_state_complete()
-    sb.sleep(3)
-
-    print("🖱️ 点击 Continue with Discord...")
-    discord_btn_selectors = [
-        'button:contains("Continue with Discord")',
-        'a:contains("Continue with Discord")',
-        '//button[contains(., "Continue with Discord")]',
-        '//a[contains(., "Continue with Discord")]',
-    ]
-    clicked = False
-    for sel in discord_btn_selectors:
-        try:
-            if sb.is_element_visible(sel):
-                sb.click(sel)
-                clicked = True
-                break
-        except Exception:
-            pass
-
-    if not clicked:
-        print("❌ 未找到 Continue with Discord 按钮")
-        return False
-
-    sb.sleep(6)
-    sb.wait_for_ready_state_complete()
-
-    # 处理 Discord OAuth2 授权确认页 (如果出现)
-    if "discord.com/oauth2/authorize" in sb.get_current_url():
-        print("🔐 检测到 Discord OAuth2 授权页面，尝试点击授权 (Authorize)...")
-        sb.sleep(3)
-        auth_selectors = [
-            'button[type="submit"]',
-            '//button[contains(., "Authorize") or contains(., "授权")]',
-        ]
-        for sel in auth_selectors:
-            try:
-                if sb.is_element_visible(sel):
-                    sb.click(sel)
-                    print("✅ 已点击 OAuth 授权按钮")
-                    break
-            except Exception:
-                pass
-        sb.sleep(6)
-        sb.wait_for_ready_state_complete()
-
-    # 跳转至账单页验证登录状态
-    sb.open(f"{BASE_URL}/dash/billings")
-    sb.wait_for_ready_state_complete()
-    sb.sleep(3)
-    current_url = sb.get_current_url()
-    current_title = sb.get_title()
-    print(f"📝 当前URL: {current_url}, Title: {current_title}")
-
-    if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-        return True
-    return False
 
 # 主流程
 def main():
@@ -456,19 +367,56 @@ def main():
 
         login_ok = False
 
-        if DISCORD_TOKEN:
-            print("🚀 启动浏览器 (Discord Token 模式)...")
+        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
+        if EMAIL and PASSWORD:
+            print("🚀 启动浏览器...")
             try:
-                if login_with_discord_token(sb, DISCORD_TOKEN):
-                    login_ok = True
-                    print("✅ Discord Token 登录成功, 当前已到达账单页")
+                print(f"🌐 访问 {BASE_URL}/login")
+                sb.open(f"{BASE_URL}/login")
+                sb.wait_for_ready_state_complete()
+                sb.sleep(3)
+                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
+                sb.sleep(12)  # 等待页面加载
+                print(f"📧 填写邮箱...")
+                sb.input('input[type="email"]', EMAIL)
+                sb.sleep(1)
+                print(f"🔑 填写密码...")
+                sb.input('input[type="password"]', PASSWORD)
+                sb.sleep(3)
+
+                if wait_turnstile_present(sb):
+                    if not handle_turnstile(sb):
+                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                        try:
+                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                            sb.sleep(4)
+                        except Exception as e:
+                            print(f"⚠️ 兜底点击失败: {e}")
+                        # sb.save_screenshot("turnstile_failed.png")
                 else:
-                    print(f"❌ Discord Token 登录后仍未到达账单页，当前URL: {sb.get_current_url()}")
+                    print("ℹ️ 未检测到 Turnstile")
+                sb.sleep(1)
+                sb.click('button[type="submit"]') # 点击登录按钮
+                print("🖱️ 提交登录按钮")
+                sb.sleep(6)  # 等待页面加载
+                sb.wait_for_ready_state_complete()
+                sb.open(f"{BASE_URL}/dash/billings")
+                sb.wait_for_ready_state_complete()
+                sb.sleep(3)
+                current_url = sb.get_current_url()
+                current_title = sb.get_title()
+                print(f"📝 当前URL: {current_url}, Title: {current_title}")
+
+                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                    login_ok = True
+                    print("✅ Password 登录成功,当前已到达账单页")
+                else:
+                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                print(f"❌ Discord Token 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Discord Token 登录失败"))
+            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
             return
 
         # 提取当前到期日期
@@ -496,6 +444,7 @@ def main():
             try:
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
+                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
                     match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
@@ -514,24 +463,25 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(15)
+                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return
 
             # 处理弹窗中的 Turnstile
-            turnstile_passed = True
+            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
                 turnstile_passed = handle_turnstile(sb)
                 if not turnstile_passed:
                     print("❌ Turnstile 验证失败，尝试兜底点击...")
                     try:
-                        sb.cdp.click_captcha()
+                        sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
                         sb.sleep(4)
                         turnstile_passed = bool(turnstile_token(sb))
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
+                    # sb.save_screenshot("turnstile_failed.png")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
